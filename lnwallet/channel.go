@@ -10726,6 +10726,20 @@ func (lc *LightningChannel) State() *chanstate.OpenChannel {
 	return lc.channelState
 }
 
+// RefreshState reloads the channel's state from disk. It must be used instead
+// of calling Refresh on the state directly while state transitions may be in
+// progress. ReceiveRevocation updates the revocation state in memory before
+// it's persisted, so a refresh in between would bring back the previous
+// revocation points, and we'd sign the next remote commitment with the wrong
+// one. Every state transition holds the channel's mutex until its changes are
+// on disk, so holding it here as well rules that out.
+func (lc *LightningChannel) RefreshState() error {
+	lc.Lock()
+	defer lc.Unlock()
+
+	return lc.channelState.Refresh()
+}
+
 // MarkBorked marks the event when the channel as reached an irreconcilable
 // state, such as a channel breach or state desynchronization. Borked channels
 // should never be added to the switch.

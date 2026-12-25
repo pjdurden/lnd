@@ -8929,6 +8929,121 @@ func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
 	require.Equal(t, realScid, diskChan.State().ZeroConfRealScid())
 }
 
+// blockingRefreshStore is a channel state store which signals that a refresh has
+// started, and holds it back until it's told to continue.
+type blockingRefreshStore struct {
+	cstate.Store
+
+	started chan struct{}
+	proceed chan struct{}
+}
+
+// RefreshChannel blocks until proceed is closed, then refreshes the channel.
+func (b *blockingRefreshStore) RefreshChannel(c *cstate.OpenChannel) error {
+	close(b.started)
+	<-b.proceed
+
+	return b.Store.RefreshChannel(c)
+}
+
+// TestChannelLinkUpdateShortChanIDDuringRevocation asserts that refreshing the
+// link's channel state for the confirmed SCID of a zero-conf channel doesn't
+// roll back the revocation state of a revocation that is received at the same
+// time. Otherwise, the next commitment is signed for an old commitment point
+// and the peer rejects it.
+func TestChannelLinkUpdateShortChanIDDuringRevocation(t *testing.T) {
+	t.Parallel()
+
+	const chanAmt = btcutil.SatoshiPerBitcoin * 5
+	const chanReserve = btcutil.SatoshiPerBitcoin * 1
+	harness, err := newSingleLinkTestHarness(t, chanAmt, chanReserve)
+	require.NoError(t, err)
+
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	alice, bob := link.channel, harness.bobChannel
+	ctx := t.Context()
+
+	addHtlc := func(id uint64) {
+		t.Helper()
+
+		htlc, _ := generateHtlcAndInvoice(t, id)
+
+		_, err := alice.AddHTLC(htlc, nil)
+		require.NoError(t, err)
+		_, err = bob.ReceiveHTLC(htlc)
+		require.NoError(t, err)
+	}
+
+	// Alice signs a new commitment for Bob, who revokes his previous one.
+	addHtlc(0)
+	aliceSigs, err := alice.SignNextCommitment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, bob.ReceiveNewCommitment(aliceSigs.CommitSigs))
+	bobRevocation, _, _, err := bob.RevokeCurrentCommitment()
+	require.NoError(t, err)
+
+	// The link is told about the confirmed SCID, and we hold back the
+	// refresh of its channel state.
+	state := alice.State()
+	store := &blockingRefreshStore{
+		Store:   state.Db,
+		started: make(chan struct{}),
+		proceed: make(chan struct{}),
+	}
+	state.Db = store
+
+	refreshErr := make(chan error, 1)
+	go func() {
+		_, err := link.UpdateShortChanID(lnwire.ShortChannelID{
+			BlockHeight: 500,
+			TxIndex:     1,
+		})
+		refreshErr <- err
+	}()
+	<-store.started
+
+	// Bob's revocation arrives while the refresh is in progress. We give
+	// Alice some time to get as far as she can with it, then let the
+	// refresh continue.
+	revokeErr := make(chan error, 1)
+	go func() {
+		_, _, err := alice.ReceiveRevocation(bobRevocation)
+		revokeErr <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	close(store.proceed)
+
+	require.NoError(t, <-refreshErr)
+	require.NoError(t, <-revokeErr)
+
+	// Alice must know Bob's latest commitment point, in memory and on disk.
+	diskChan, err := harness.aliceRestore()
+	require.NoError(t, err)
+	for _, s := range []*cstate.OpenChannel{state, diskChan.State()} {
+		nextPoint := s.RemoteNextRevocation.UnwrapOrFail(t)
+		require.True(
+			t, nextPoint.IsEqual(bobRevocation.NextRevocationKey),
+			"next revocation point was rolled back",
+		)
+	}
+
+	// Complete the state transition. The next commitment that Alice signs
+	// must be valid for Bob.
+	bobSigs, err := bob.SignNextCommitment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, alice.ReceiveNewCommitment(bobSigs.CommitSigs))
+	aliceRevocation, _, _, err := alice.RevokeCurrentCommitment()
+	require.NoError(t, err)
+	_, _, err = bob.ReceiveRevocation(aliceRevocation)
+	require.NoError(t, err)
+
+	addHtlc(1)
+	aliceSigs, err = alice.SignNextCommitment(ctx)
+	require.NoError(t, err)
+	require.NoError(t, bob.ReceiveNewCommitment(aliceSigs.CommitSigs))
+}
+
 // TestChannelLinkResolutionSettlePersistsPreimage asserts that a settle which
 // originates inside our node, such as an HTLC interceptor settling a held
 // forward, persists the preimage before it is revealed to the peer, and that
